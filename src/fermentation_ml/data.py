@@ -16,6 +16,36 @@ from . import columns as C
 FAULTY_BATCHES = range(91, 101)
 
 
+def add_batch_id(df: pd.DataFrame) -> pd.DataFrame:
+    """Number the batches from the point where the time column restarts.
+
+    The batches are stored one after another, so time climbs through a run and
+    then drops back towards zero at the start of the next.  Those drops are the
+    batch boundaries, and they survive any mislabelling of the headers.
+    """
+    time = C.require(df.columns, C.TIME)
+    t = pd.to_numeric(df[time], errors="coerce").ffill()
+    out = df.copy()
+    out[C.DERIVED] = (t.diff().fillna(0) < 0).cumsum() + 1
+    return out
+
+
+def faulty_batches(df: pd.DataFrame) -> list:
+    """Batches flagged as faulty by the fault reference column.
+
+    Falls back to the documented batches 91-100 when that column is missing or
+    carries nothing, which happens when the shifted headers scramble it.
+    """
+    batch = C.batch_column(df)
+    fault = C.find(df.columns, C.FAULT)
+    if fault is not None:
+        flagged = pd.to_numeric(df[fault], errors="coerce").fillna(0) != 0
+        found = sorted(df.loc[flagged, batch].unique())
+        if 0 < len(found) < df[batch].nunique():
+            return found
+    return [b for b in sorted(df[batch].unique()) if b in set(FAULTY_BATCHES)]
+
+
 def load(path: str, drop_raman: bool = True) -> pd.DataFrame:
     """Read the dataset and drop the Raman spectra columns.
 
@@ -26,18 +56,26 @@ def load(path: str, drop_raman: bool = True) -> pd.DataFrame:
     df = pd.read_csv(path)
     if drop_raman:
         df = df[[c for c in df.columns if not str(c).strip().replace(".", "", 1).isdigit()]]
+    try:
+        C.batch_column(df)
+    except KeyError:
+        df = add_batch_id(df)
     return df
 
 
-def split_xy(df: pd.DataFrame):
+def split_xy(df: pd.DataFrame, row_stride: int = 1):
     """Return features, target, batch labels and the sensor columns used."""
     from .features import build
 
-    batch = C.require(df.columns, C.BATCH)
+    batch = C.batch_column(df)
     target = C.require(df.columns, C.TARGET)
     sensors = C.sensor_columns(df.columns)
     X, names = build(df, sensors)
     keep = df[target].notna()
+    if row_stride > 1:
+        thin = pd.Series(False, index=df.index)
+        thin.iloc[::row_stride] = True
+        keep &= thin
     return X.loc[keep, names], df.loc[keep, target], df.loc[keep, batch], sensors
 
 
